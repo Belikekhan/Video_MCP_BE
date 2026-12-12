@@ -17,6 +17,11 @@ const VIDEO_PLAN_SCHEMA = {
       type: Type.STRING,
       description: 'Short catchy video title in the requested target language.',
     },
+    visualStyle: {
+      type: Type.STRING,
+      description:
+        'One consistent visual art direction in English shared across all scenes (e.g., "cinematic 3D Pixar style, warm golden lighting, consistent main character").',
+    },
     scenes: {
       type: Type.ARRAY,
       description: 'Exactly 4 sequential scenes for a short vertical video.',
@@ -28,40 +33,58 @@ const VIDEO_PLAN_SCHEMA = {
             description:
               '1-2 natural spoken sentences in the requested target language, plain text without emojis or markdown.',
           },
-          imagePrompt: {
-            type: Type.STRING,
-            description:
-              'Detailed, cinematic English visual description for vertical 9:16 AI image generation with no text overlays.',
-          },
           caption: {
             type: Type.STRING,
             description:
               'Concise on-screen subtitle text in the requested target language matching the narration.',
           },
+          videoQuery: {
+            type: Type.STRING,
+            description:
+              '2 to 3 broad, concrete English keywords for Pixabay stock video search (e.g., "indian city night", "coding laptop dark"). No abstract concepts or character names.',
+          },
+          imagePrompt: {
+            type: Type.STRING,
+            description:
+              'Detailed English scene description matching the shared visualStyle for vertical 9:16 AI image generation with no text overlays.',
+          },
         },
-        required: ['narration', 'imagePrompt', 'caption'],
+        required: ['narration', 'caption', 'videoQuery', 'imagePrompt'],
       },
     },
   },
-  required: ['title', 'scenes'],
+  required: ['title', 'visualStyle', 'scenes'],
 };
 
 /**
  * Generate a 4-scene structured AI video script & visual plan via Gemini.
  * @param {string} prompt
  * @param {'hi' | 'en' | 'mr'} language
- * @returns {Promise<{ title: string, scenes: Array<{ narration: string, imagePrompt: string, caption: string }> }>}
+ * @param {'stock' | 'ai'} [visualMode='stock']
+ * @returns {Promise<{
+ *   title: string,
+ *   visualStyle: string,
+ *   scenes: Array<{ narration: string, caption: string, videoQuery: string, imagePrompt: string }>
+ * }>}
  */
-export async function generateVideoScript(prompt, language) {
+export async function generateVideoScript(prompt, language, visualMode = 'stock') {
   const ai = getGeminiClient();
   const languageDescription = LANGUAGE_INSTRUCTIONS[language];
+
+  const modeGuidance =
+    visualMode === 'stock'
+      ? 'The video will use real vertical stock video clips, so make each scene\'s "videoQuery" especially concrete, visual, and searchable (2-3 simple English keywords like "mumbai traffic night" or "sunrise ocean waves").'
+      : 'The video will use style-consistent AI artwork with Ken Burns motion, so make "visualStyle" cohesive and every scene\'s "imagePrompt" rich and strictly aligned with that "visualStyle".';
 
   const systemInstruction = [
     'You are an expert short-form vertical video scriptwriter and visual director.',
     'Generate a cohesive 4-scene short video plan based on the user prompt.',
     `Write "title", every scene's "narration", and every scene's "caption" strictly in ${languageDescription}`,
-    'Write every scene\'s "imagePrompt" ALWAYS in rich, detailed English describing lighting, subject, composition, mood, and style for a 9:16 vertical frame, without any text/words in the image.',
-    'Keep each narration concise (1-2 sentences, ideal for a 5-7 second scene) and free of emojis, asterisks, or markdown formatting so text-to-speech reads it naturally.',
+    'Write "visualStyle" as one consistent English art direction (lighting, palette, rendering style, subject continuity).',
+    'Write every scene\'s "videoQuery" as 2 to 3 broad, concrete English keywords suitable for stock video search — avoid abstract words, metaphors, or proper character names.',
+    'Write every scene\'s "imagePrompt" in detailed English describing the scene to match "visualStyle" for a 9:16 vertical frame without any text or watermarks.',
+    modeGuidance,
+    'Keep each narration concise (1-2 sentences, ideal for a 5-8 second scene) and free of emojis, asterisks, or markdown formatting so text-to-speech reads it naturally.',
     'Return exactly 4 scenes.',
   ].join(' ');
 
@@ -97,6 +120,8 @@ export async function generateVideoScript(prompt, language) {
     !parsed ||
     typeof parsed.title !== 'string' ||
     !parsed.title.trim() ||
+    typeof parsed.visualStyle !== 'string' ||
+    !parsed.visualStyle.trim() ||
     !Array.isArray(parsed.scenes) ||
     parsed.scenes.length === 0
   ) {
@@ -105,22 +130,24 @@ export async function generateVideoScript(prompt, language) {
 
   const normalizedScenes = parsed.scenes.slice(0, 4).map((scene, index) => {
     const narration = typeof scene?.narration === 'string' ? scene.narration.trim() : '';
+    const caption = typeof scene?.caption === 'string' ? scene.caption.trim() : '';
+    const videoQuery = typeof scene?.videoQuery === 'string' ? scene.videoQuery.trim() : '';
     const imagePrompt =
       typeof scene?.imagePrompt === 'string' ? scene.imagePrompt.trim() : '';
-    const caption = typeof scene?.caption === 'string' ? scene.caption.trim() : '';
 
-    if (!narration || !imagePrompt || !caption) {
+    if (!narration || !caption || !videoQuery || !imagePrompt) {
       throw new AppError(
         `Scene ${index + 1} from Gemini is missing required fields.`,
         502
       );
     }
 
-    return { narration, imagePrompt, caption };
+    return { narration, caption, videoQuery, imagePrompt };
   });
 
   return {
     title: parsed.title.trim(),
+    visualStyle: parsed.visualStyle.trim(),
     scenes: normalizedScenes,
   };
 }

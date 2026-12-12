@@ -4,7 +4,7 @@ import {
   deleteVideo,
   generateAssets,
   getVideos,
-  proxyImage,
+  proxyMedia,
   uploadVideo,
 } from '../controllers/video.controller.js';
 import { AppError, asyncHandler } from '../middlewares/error.middleware.js';
@@ -29,7 +29,8 @@ const upload = multer({
 });
 
 router.post('/generate-assets', asyncHandler(generateAssets));
-router.get('/proxy-image', asyncHandler(proxyImage));
+router.get('/proxy-media', asyncHandler(proxyMedia));
+router.get('/proxy-image', asyncHandler(proxyMedia));
 router.post('/:id/upload', upload.single('video'), asyncHandler(uploadVideo));
 router.get('/', asyncHandler(getVideos));
 router.delete('/:id', asyncHandler(deleteVideo));

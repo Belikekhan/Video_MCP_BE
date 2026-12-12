@@ -1,4 +1,5 @@
 import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { getCloudinary } from '../config/cloudinary.js';
 import {
   createVideo,
@@ -10,12 +11,14 @@ import {
 import { generateVideoScript } from '../services/script.service.js';
 import { synthesizeSpeechBase64 } from '../services/tts.service.js';
 import {
-  buildPollinationsImageUrl,
-  fetchProxiedImage,
+  buildPollinationsImage,
+  fetchPixabayVideo,
+  fetchProxiedMedia,
 } from '../services/media.service.js';
 import { AppError, assertEnvVars } from '../middlewares/error.middleware.js';
 
 const SUPPORTED_LANGUAGES = new Set(['hi', 'en', 'mr']);
+const SUPPORTED_VISUAL_MODES = new Set(['stock', 'ai']);
 const UUID_REGEX =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -60,11 +63,12 @@ function uploadVideoBufferToCloudinary(buffer) {
 
 /**
  * POST /api/videos/generate-assets
- * Generates script, TTS voiceovers (base64 MP3), Pollinations image URLs,
- * and saves initial video record in Supabase with status 'processing'.
+ * Generates script, TTS voiceovers (base64 MP3), and visual media
+ * (Pixabay HD MP4 clips in 'stock' mode, or style-consistent Pollinations
+ * images with a shared seed in 'ai' mode), then saves record in Supabase.
  */
 export async function generateAssets(req, res) {
-  const { prompt, language } = req.body ?? {};
+  const { prompt, language, visualMode = 'stock' } = req.body ?? {};
 
   if (typeof prompt !== 'string' || !prompt.trim()) {
     throw new AppError('Field "prompt" is required and must be a non-empty string.', 400);
@@ -79,37 +83,67 @@ export async function generateAssets(req, res) {
     throw new AppError('Field "language" must be one of: "hi", "en", or "mr".', 400);
   }
 
+  if (
+    typeof visualMode !== 'string' ||
+    !SUPPORTED_VISUAL_MODES.has(visualMode.trim())
+  ) {
+    throw new AppError('Field "visualMode" must be one of: "stock" or "ai".', 400);
+  }
+
   const normalizedLanguage = language.trim();
+  const normalizedVisualMode = visualMode.trim();
 
   // Fail fast with a clear JSON error before calling external services if env vars are missing
   assertEnvVars(['GEMINI_API_KEY', 'SUPABASE_URL', 'SUPABASE_SERVICE_ROLE_KEY']);
 
-  const { title, scenes } = await generateVideoScript(trimmedPrompt, normalizedLanguage);
-
-  const enrichedScenes = await Promise.all(
-    scenes.map(async (scene) => {
-      const [audioBase64, imageUrl] = await Promise.all([
-        synthesizeSpeechBase64(scene.narration, normalizedLanguage),
-        Promise.resolve(buildPollinationsImageUrl(scene.imagePrompt)),
-      ]);
-
-      return {
-        narration: scene.narration,
-        imagePrompt: scene.imagePrompt,
-        caption: scene.caption,
-        imageUrl,
-        audioBase64,
-      };
-    })
+  const { title, visualStyle, scenes } = await generateVideoScript(
+    trimmedPrompt,
+    normalizedLanguage,
+    normalizedVisualMode
   );
+
+  const sharedSeed = Math.floor(Math.random() * 1_000_000_000) + 1;
+  const usedVideoIds = new Set();
+
+  // Generate voiceover audio in parallel across all scenes
+  const audioTracks = await Promise.all(
+    scenes.map((scene) => synthesizeSpeechBase64(scene.narration, normalizedLanguage))
+  );
+
+  // Resolve visual media sequentially when in 'stock' mode so Pixabay video IDs stay deduplicated
+  const enrichedScenes = [];
+  for (let i = 0; i < scenes.length; i += 1) {
+    const scene = scenes[i];
+    const media =
+      normalizedVisualMode === 'stock'
+        ? await fetchPixabayVideo(scene.videoQuery, {
+            usedVideoIds,
+            visualStyle,
+            imagePrompt: scene.imagePrompt,
+            sharedSeed,
+          })
+        : buildPollinationsImage(visualStyle, scene.imagePrompt, sharedSeed);
+
+    enrichedScenes.push({
+      narration: scene.narration,
+      caption: scene.caption,
+      videoQuery: scene.videoQuery,
+      imagePrompt: scene.imagePrompt,
+      audioBase64: audioTracks[i],
+      mediaType: media.mediaType,
+      mediaUrl: media.mediaUrl,
+    });
+  }
 
   // Store lightweight scene metadata in Supabase JSONB (excluding large base64 audio)
   const storedScenes = enrichedScenes.map(
-    ({ narration, imagePrompt, caption, imageUrl }) => ({
+    ({ narration, caption, videoQuery, imagePrompt, mediaType, mediaUrl }) => ({
       narration,
-      imagePrompt,
       caption,
-      imageUrl,
+      videoQuery,
+      imagePrompt,
+      mediaType,
+      mediaUrl,
     })
   );
 
@@ -124,26 +158,45 @@ export async function generateAssets(req, res) {
   res.status(201).json({
     videoId: created.id,
     title,
+    visualStyle,
+    visualMode: normalizedVisualMode,
     language: normalizedLanguage,
     scenes: enrichedScenes,
   });
 }
 
 /**
- * GET /api/videos/proxy-image?url=...
- * Proxies external image URLs with permissive CORS headers for client-side FFmpeg.wasm.
+ * GET /api/videos/proxy-media?url=... (also aliased on /proxy-image)
+ * Streams allowlisted external media (video/mp4 or image/*) with permissive CORS headers
+ * for client-side FFmpeg.wasm.
  */
-export async function proxyImage(req, res) {
-  const { buffer, contentType } = await fetchProxiedImage(req.query?.url);
+export async function proxyMedia(req, res) {
+  const { stream, contentType, contentLength } = await fetchProxiedMedia(
+    req.query?.url
+  );
 
-  res.set({
+  const headers = {
     'Content-Type': contentType,
     'Access-Control-Allow-Origin': '*',
     'Cross-Origin-Resource-Policy': 'cross-origin',
     'Cache-Control': 'public, max-age=3600',
-  });
+  };
 
-  res.status(200).send(buffer);
+  if (contentLength) {
+    headers['Content-Length'] = contentLength;
+  }
+
+  res.status(200).set(headers);
+
+  try {
+    await pipeline(stream, res);
+  } catch (err) {
+    // Client aborted request or stream broke mid-transfer
+    if (!res.headersSent) {
+      throw new AppError(`Failed to stream proxied media: ${err.message}`, 502);
+    }
+    res.destroy(err);
+  }
 }
 
 /**
